@@ -1,10 +1,10 @@
 [Unit]
 Description=Grow the skos overlay filesystem to fill its disk file
 After=local-fs.target
+ConditionPathExists=/dev/vdb
 
 [Service]
 Type=oneshot
-# VERIFY: confirm the overlay device name and that online grow works on the mounted device.
 ExecStart=/bin/sh -c 'resize2fs /dev/vdb || true'
 RemainAfterExit=yes
 

@@ -1,8 +1,13 @@
-# DRAFT. Builds the Ubuntu ARM64 base image and attaches it to a GitHub Release.
-# Agent: confirm the runner label is currently valid for this repo and that the job fits in disk/time limits.
+# Builds the Ubuntu ARM64 base image and attaches it to a GitHub Release.
+# Trigger: push a tag starting with "base-" (e.g. base-20261221) or run manually.
 name: build-base-image
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (base-...); leave empty to generate one"
+        required: false
+        default: ""
   push:
     tags: ["base-*"]
 permissions:
@@ -10,22 +15,32 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      - name: Show disk space
+        run: df -h /
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y debootstrap parted dosfstools e2fsprogs python3
       - name: Build base image
         run: sudo ./base-image/build-ubuntu-arm64.sh
       - name: Build overlay template
-        run: ./base-image/make-overlay-template.sh
+        run: sudo ./base-image/make-overlay-template.sh
       - name: Make release files
+        id: meta
         run: |
-          TAG="${GITHUB_REF_NAME:-manual}"
-          ID="ubuntu-24.04-arm64-desktop-$(date +%Y%m%d)"
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME:-}"; fi
+          if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="base-$(date -u +%Y%m%d-%H%M%S)"; fi
+          ID="ubuntu-24.04-arm64-desktop-$(date -u +%Y%m%d)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
           python3 base-image/make_manifest.py release out/ubuntu-24.04-arm64-desktop.img out/overlay-template.img "$GITHUB_REPOSITORY" "$TAG" "$ID"
+          ls -lh release/
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Base image ${{ steps.meta.outputs.id }}
           files: release/*

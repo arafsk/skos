@@ -5,7 +5,6 @@ Description=Shared folder from the Mac (virtiofs tag macshare)
 What=macshare
 Where=/mnt/macshare
 Type=virtiofs
-Options=nofail
 
 [Install]
 WantedBy=multi-user.target

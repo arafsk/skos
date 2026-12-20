@@ -51,8 +51,11 @@ final class VMController: NSObject, ObservableObject, VZVirtualMachineDelegate {
         let cores = ProcessInfo.processInfo.processorCount
         c.cpuCount = min(max(cores / 2, VZVirtualMachineConfiguration.minimumAllowedCPUCount),
                          VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+        let mib: UInt64 = 1024 * 1024
         let wanted = max(ProcessInfo.processInfo.physicalMemory / 3, 4 * 1024 * 1024 * 1024)
-        c.memorySize = min(max(wanted, VZVirtualMachineConfiguration.minimumAllowedMemorySize),
+        // Virtualization.framework requires memorySize to be a multiple of 1 MiB.
+        let aligned = (wanted / mib) * mib
+        c.memorySize = min(max(aligned, VZVirtualMachineConfiguration.minimumAllowedMemorySize),
                            VZVirtualMachineConfiguration.maximumAllowedMemorySize)
 
         // Boot: UEFI

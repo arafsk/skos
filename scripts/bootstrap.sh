@@ -26,7 +26,7 @@ else say "FAIL: swift not found."; ok=0; fi
 command -v git >/dev/null 2>&1 && say "OK: git" || { say "FAIL: git not found."; ok=0; }
 command -v gh  >/dev/null 2>&1 && say "OK: GitHub CLI (gh)" || say "NOTE: GitHub CLI missing (needed in Phase 2). Install with: brew install gh"
 
-free_gb=$(df -g "$HOME" | awk 'NR==2{print $4}')
+free_gb=$(df -k "$HOME" | awk 'NR==2{printf "%d", $4/1024/1024}')
 [ "${free_gb:-0}" -ge 40 ] && say "OK: ${free_gb} GB free" || { say "WARN: only ${free_gb:-?} GB free; 40+ GB recommended."; }
 
 [ "$ok" = 1 ] && say "READY" || { say "NOT READY"; exit 1; }

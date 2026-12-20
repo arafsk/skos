@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# DRAFT. Run as root on Linux ARM64. Never executed yet: test and fix in CI.
-# Output: out/ubuntu-24.04-arm64-desktop.img  (raw disk: GPT, 512MB ESP + ext4 root)
+# Builds the Ubuntu 24.04 ARM64 base image. Run as root on Linux ARM64 (CI).
+# Output: out/ubuntu-24.04-arm64-desktop.img (raw disk: GPT, 512MB ESP + ext4 root)
 set -euo pipefail
 
 IMG="${IMG:-out/ubuntu-24.04-arm64-desktop.img}"
@@ -22,6 +22,7 @@ LOOP="$(losetup --find --show --partscan "$IMG")"
 
 cleanup() {
   set +e
+  sync
   umount -R "$ROOT" 2>/dev/null
   losetup -d "$LOOP" 2>/dev/null
   rm -rf "$WORK"
@@ -31,15 +32,20 @@ trap cleanup EXIT
 parted -s "$LOOP" mklabel gpt \
   mkpart ESP fat32 1MiB 513MiB set 1 esp on \
   mkpart root ext4 513MiB 100%
-partprobe "$LOOP"; sleep 1
+partprobe "$LOOP" || true
+udevadm settle || true
+sleep 1
+[ -b "${LOOP}p1" ] && [ -b "${LOOP}p2" ] || { echo "partition devices did not appear"; exit 1; }
 mkfs.vfat -F32 -n EFI "${LOOP}p1"
-mkfs.ext4 -L skos-root "${LOOP}p2"
+mkfs.ext4 -F -L skos-root "${LOOP}p2"
 
 mount "${LOOP}p2" "$ROOT"
 mkdir -p "$ROOT/boot/efi"
 mount "${LOOP}p1" "$ROOT/boot/efi"
 
-debootstrap --arch arm64 --include=systemd-sysv,locales,ca-certificates "$SUITE" "$ROOT" "$MIRROR"
+debootstrap --arch arm64 --components=main,universe \
+  --include=systemd-sysv,locales,ca-certificates,sudo \
+  "$SUITE" "$ROOT" "$MIRROR"
 
 # Files that ship inside the image (systemd units etc.)
 cp -a "$HERE/rootfs-overlay/." "$ROOT/"
@@ -49,6 +55,8 @@ LABEL=skos-root  /          ext4  defaults,noatime  0 1
 LABEL=EFI         /boot/efi  vfat  umask=0077        0 1
 FSTAB
 
+rm -f "$ROOT/etc/apt/sources.list"
+mkdir -p "$ROOT/etc/apt/sources.list.d"
 cat > "$ROOT/etc/apt/sources.list.d/ubuntu.sources" <<SRC
 Types: deb
 URIs: $MIRROR
@@ -57,22 +65,95 @@ Components: main universe
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SRC
 
+# DNS for apt inside the chroot (replaced by systemd-resolved later)
+cp -L /etc/resolv.conf "$ROOT/etc/resolv.conf"
+
 for d in dev dev/pts proc sys; do mount --bind "/$d" "$ROOT/$d"; done
 
-chroot "$ROOT" /bin/bash -euxo pipefail <<CHROOT
+chroot "$ROOT" /usr/bin/env \
+  DEBIAN_FRONTEND=noninteractive \
+  DESKTOP_PKG="$DESKTOP_PKG" \
+  OVERLAY_DEV="$OVERLAY_DEV" \
+  /bin/bash -euxo pipefail <<'CHROOT'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y linux-image-generic grub-efi-arm64 initramfs-tools \
-    $DESKTOP_PKG overlayroot spice-vdagent network-manager openssh-client zram-tools
-# Overlay: root read-only, writes go to the second disk (VERIFY syntax: man overlayroot.conf)
-echo 'overlayroot="device:dev=$OVERLAY_DEV,recurse=0"' > /etc/overlayroot.conf
+apt-get -y upgrade
+apt-get install -y --no-install-recommends \
+    linux-image-generic grub-efi-arm64 initramfs-tools \
+    "$DESKTOP_PKG" overlayroot spice-vdagent \
+    network-manager systemd-resolved gnome-terminal gnome-keyring \
+    sudo nano openssh-client zram-tools ubuntu-wallpapers \
+    yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon \
+    policykit-desktop-privileges xdg-user-dirs
+
+# Basic system identity
+echo skos > /etc/hostname
+cat > /etc/hosts <<'HOSTS'
+127.0.0.1 localhost
+127.0.1.1 skos
+::1 ip6-localhost ip6-loopback
+HOSTS
+systemd-machine-id-setup
+
+# Locale
+echo 'LANG=en_US.UTF-8' > /etc/default/locale
+locale-gen en_US.UTF-8
+
+# NetworkManager handles the virtio NIC (DHCP) via netplan
+mkdir -p /etc/netplan
+cat > /etc/netplan/01-network-manager-all.yaml <<'NETPLAN'
+network:
+  version: 2
+  renderer: NetworkManager
+NETPLAN
+systemctl enable NetworkManager systemd-resolved
+
+# Overlay: root read-only, writes go to the second disk (see man overlayroot.conf)
+echo "overlayroot=\"device:dev=$OVERLAY_DEV,timeout=30,recurse=0\"" > /etc/overlayroot.local.conf
 update-initramfs -u
+
+# GRUB: install to the removable path (EFI/BOOT/BOOTAA64.EFI) and stop it trying
+# to write the recordfail flag to the read-only base disk.
+sed -i 's/save_env recordfail/true/' /etc/grub.d/00_header
+cat > /etc/default/grub <<'GRUBDEF'
+GRUB_DEFAULT=0
+GRUB_TIMEOUT=0
+GRUB_TIMEOUT_STYLE=hidden
+GRUB_DISTRIBUTOR=skos
+GRUB_CMDLINE_LINUX_DEFAULT="quiet"
+GRUB_CMDLINE_LINUX=""
+GRUB_TERMINAL=console
+GRUB_DISABLE_OS_PROBER=true
+GRUBDEF
 grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram
 update-grub
-systemctl enable NetworkManager skos-resize-overlay.service mnt-macshare.mount || true
+
+# Default desktop user with automatic login
+useradd -m -s /bin/bash -G sudo,adm,audio,cdrom,dialout,dip,floppy,input,netdev,plugdev,video skos
+for g in render kvm; do getent group "$g" >/dev/null && usermod -aG "$g" skos || true; done
+echo 'skos:skos' | chpasswd
+echo 'skos ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/skos
+chmod 0440 /etc/sudoers.d/skos
+mkdir -p /home/skos/.config
+touch /home/skos/.config/gnome-initial-setup-done
+chown -R skos:skos /home/skos
+cat > /etc/gdm3/custom.conf <<'GDM'
+[daemon]
+WaylandEnable=true
+AutomaticLoginEnable=true
+AutomaticLogin=skos
+AutomaticLoginDelay=0
+GDM
+systemctl set-default graphical.target
+systemctl enable gdm3 skos-resize-overlay.service mnt-macshare.mount || true
+
+# DNS now handled by systemd-resolved
+ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+
 # Trim: services we do not need in a VM
-systemctl disable --now apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+systemctl disable apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
 apt-get clean
 CHROOT
 
+sync
 echo "Base image ready: $IMG"
