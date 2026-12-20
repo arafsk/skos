@@ -1,0 +1,31 @@
+# DRAFT. Builds the Ubuntu ARM64 base image and attaches it to a GitHub Release.
+# Agent: confirm the runner label is currently valid for this repo and that the job fits in disk/time limits.
+name: build-base-image
+on:
+  workflow_dispatch:
+  push:
+    tags: ["base-*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y debootstrap parted dosfstools e2fsprogs python3
+      - name: Build base image
+        run: sudo ./base-image/build-ubuntu-arm64.sh
+      - name: Build overlay template
+        run: ./base-image/make-overlay-template.sh
+      - name: Make release files
+        run: |
+          TAG="${GITHUB_REF_NAME:-manual}"
+          ID="ubuntu-24.04-arm64-desktop-$(date +%Y%m%d)"
+          python3 base-image/make_manifest.py release out/ubuntu-24.04-arm64-desktop.img out/overlay-template.img "$GITHUB_REPOSITORY" "$TAG" "$ID"
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: release/*
