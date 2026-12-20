@@ -89,9 +89,11 @@ apt-get install -y --no-install-recommends \
 # Basic system identity
 echo skos > /etc/hostname
 cat > /etc/hosts <<'HOSTS'
-127.0.0.1 localhost
-127.0.1.1 skos
-::1 ip6-localhost ip6-loopback
+127.0.1.1       skos
+127.0.0.1       localhost
+::1             localhost ip6-localhost ip6-loopback
+ff02::1         ip6-allnodes
+ff02::2         ip6-allrouters
 HOSTS
 systemd-machine-id-setup
 
@@ -106,7 +108,6 @@ network:
   version: 2
   renderer: NetworkManager
 NETPLAN
-systemctl enable NetworkManager systemd-resolved
 
 # Overlay: root read-only, writes go to the second disk (see man overlayroot.conf)
 echo "overlayroot=\"device:dev=$OVERLAY_DEV,timeout=30,recurse=0\"" > /etc/overlayroot.local.conf
@@ -129,9 +130,12 @@ grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram
 update-grub
 
 # Default desktop user with automatic login
-useradd -m -s /bin/bash -G sudo,adm,audio,cdrom,dialout,dip,floppy,input,netdev,plugdev,video skos
+useradd -m -s /bin/bash -G sudo skos
+for g in adm audio cdrom dialout dip floppy input netdev plugdev video users; do groupadd -f "$g" >/dev/null && usermod -aG "$g" skos || true; done
 for g in render kvm; do getent group "$g" >/dev/null && usermod -aG "$g" skos || true; done
 echo 'skos:skos' | chpasswd
+passwd -l root
+
 echo 'skos ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/skos
 chmod 0440 /etc/sudoers.d/skos
 mkdir -p /home/skos/.config
@@ -150,8 +154,12 @@ systemctl enable gdm3 skos-resize-overlay.service mnt-macshare.mount || true
 # DNS now handled by systemd-resolved
 ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
+systemctl enable NetworkManager systemd-resolved
+
 # Trim: services we do not need in a VM
+systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
 systemctl disable apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+apt-get autoremove
 apt-get clean
 CHROOT
 
