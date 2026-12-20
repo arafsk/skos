@@ -2,7 +2,21 @@ import Foundation
 import Virtualization
 import SkosCore
 
-/// DRAFT: builds and runs the VM. Never compiled. Verify every API name against Apple's docs.
+enum VMError: LocalizedError {
+    case baseImageMissing
+    case invalidConfiguration(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .baseImageMissing:
+            return "The Ubuntu image has not been downloaded yet."
+        case .invalidConfiguration(let message):
+            return "Could not prepare the virtual machine: \(message)"
+        }
+    }
+}
+
+/// Builds and runs the virtual machine.
 /// Disk order matters: first disk = base image (read-only), second = overlay (read-write).
 @MainActor
 final class VMController: NSObject, ObservableObject, VZVirtualMachineDelegate {
@@ -10,44 +24,75 @@ final class VMController: NSObject, ObservableObject, VZVirtualMachineDelegate {
     @Published var statusText = "Stopped"
     @Published var isRunning = false
 
-    func start(imageID: String, profile: String) {
-        do {
-            let base = SkosPaths.baseImage(id: imageID)
-            guard FileManager.default.fileExists(atPath: base.path) else {
-                statusText = "Base image not found. Run the first-run download (Phase 4)."
-                return
-            }
-            let template = SkosPaths.baseDir(id: imageID).appendingPathComponent("overlay-template.img")
-            let paths = try ProfileManager.ensureProfile(name: profile, template: template)
-            let config = try makeConfiguration(base: base, overlay: paths.overlay, efiVars: paths.efiVars)
-            try config.validate()
+    var onStarted: (() -> Void)?
+    var onStopped: ((String?) -> Void)?
 
-            let vm = VZVirtualMachine(configuration: config)
-            vm.delegate = self
-            machine = vm
-            statusText = "Starting…"
-            vm.start { [weak self] result in
-                Task { @MainActor in
-                    switch result {
-                    case .success: self?.isRunning = true; self?.statusText = "Running"
-                    case .failure(let e): self?.statusText = "Could not start: \(e.localizedDescription)"
-                    }
+    func start(imageID: String, profile: String) throws {
+        let base = SkosPaths.baseImage(id: imageID)
+        guard FileManager.default.fileExists(atPath: base.path) else {
+            throw VMError.baseImageMissing
+        }
+        let template = SkosPaths.baseDir(id: imageID).appendingPathComponent("overlay-template.img")
+        let paths = try ProfileManager.ensureProfile(name: profile, template: template, baseImageID: imageID)
+        let config = try makeConfiguration(base: base, overlay: paths.overlay, efiVars: paths.efiVars)
+        do {
+            try config.validate()
+        } catch {
+            throw VMError.invalidConfiguration(error.localizedDescription)
+        }
+
+        let vm = VZVirtualMachine(configuration: config)
+        vm.delegate = self
+        machine = vm
+        statusText = "Starting…"
+        vm.start { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.isRunning = true
+                    self.statusText = "Running"
+                    self.onStarted?()
+                case .failure(let error):
+                    self.machine = nil
+                    self.isRunning = false
+                    self.statusText = "Could not start"
+                    self.onStopped?(error.localizedDescription)
                 }
             }
-        } catch {
-            statusText = "Error: \(error.localizedDescription)"
         }
     }
 
+    /// Polite shutdown request to the guest.
     func requestStop() {
-        // Polite shutdown request to the guest; add "Force stop" (vm.stop) in Phase 5.
+        statusText = "Stopping…"
         try? machine?.requestStop()
+    }
+
+    /// Immediate stop (equivalent to pulling the power plug).
+    func forceStop(completion: @escaping () -> Void) {
+        guard let vm = machine else {
+            completion()
+            return
+        }
+        statusText = "Stopping…"
+        vm.stop { [weak self] _ in
+            Task { @MainActor in
+                if let self, self.machine != nil {
+                    self.machine = nil
+                    self.isRunning = false
+                    self.statusText = "Stopped"
+                    self.onStopped?(nil)
+                }
+                completion()
+            }
+        }
     }
 
     private func makeConfiguration(base: URL, overlay: URL, efiVars: URL) throws -> VZVirtualMachineConfiguration {
         let c = VZVirtualMachineConfiguration()
 
-        // CPU and memory: half the Mac, clamped to what Apple allows.
+        // CPU and memory: half the Mac (min 2 cores), 1/3 of RAM (min 4 GiB).
         let cores = ProcessInfo.processInfo.processorCount
         c.cpuCount = min(max(cores / 2, VZVirtualMachineConfiguration.minimumAllowedCPUCount),
                          VZVirtualMachineConfiguration.maximumAllowedCPUCount)
@@ -107,8 +152,8 @@ final class VMController: NSObject, ObservableObject, VZVirtualMachineDelegate {
         spice.ports[0] = port
         c.consoleDevices = [spice]
 
-        // Shared folder (virtiofs tag "macshare"); TODO Phase 5: let the user choose the folder.
-        let shareDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("skos Shared")
+        // Shared folder (virtiofs tag "macshare")
+        let shareDir = SkosPaths.sharedFolder
         try? FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
         let fs = VZVirtioFileSystemDeviceConfiguration(tag: "macshare")
         fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: shareDir, readOnly: false))
@@ -119,9 +164,22 @@ final class VMController: NSObject, ObservableObject, VZVirtualMachineDelegate {
 
     // MARK: VZVirtualMachineDelegate
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-        Task { @MainActor in self.isRunning = false; self.statusText = "Stopped" }
+        Task { @MainActor in
+            guard self.machine != nil else { return }
+            self.machine = nil
+            self.isRunning = false
+            self.statusText = "Stopped"
+            self.onStopped?(nil)
+        }
     }
+
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        Task { @MainActor in self.isRunning = false; self.statusText = "Stopped with error: \(error.localizedDescription)" }
+        Task { @MainActor in
+            guard self.machine != nil else { return }
+            self.machine = nil
+            self.isRunning = false
+            self.statusText = "Stopped with error"
+            self.onStopped?(error.localizedDescription)
+        }
     }
 }

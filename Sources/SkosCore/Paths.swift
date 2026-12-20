@@ -24,4 +24,9 @@ public enum SkosPaths {
     public static func profileDir(name: String) -> URL {
         users.appendingPathComponent(name, isDirectory: true)
     }
+
+    /// Folder shared with Linux (mounted inside at /mnt/macshare).
+    public static var sharedFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("skos Shared", isDirectory: true)
+    }
 }
