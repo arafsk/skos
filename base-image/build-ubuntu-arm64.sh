@@ -61,7 +61,7 @@ cat > "$ROOT/etc/apt/sources.list.d/ubuntu.sources" <<SRC
 Types: deb
 URIs: $MIRROR
 Suites: $SUITE $SUITE-updates $SUITE-security
-Components: main universe
+Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 SRC
 
@@ -70,11 +70,11 @@ cp -L /etc/resolv.conf "$ROOT/etc/resolv.conf"
 
 for d in dev dev/pts proc sys; do mount --bind "/$d" "$ROOT/$d"; done
 
-chroot "$ROOT" /usr/bin/env \
-  DEBIAN_FRONTEND=noninteractive \
+chroot "$ROOT" /usr/bin/env DEBIAN_FRONTEND=noninteractive \
   DESKTOP_PKG="$DESKTOP_PKG" \
   OVERLAY_DEV="$OVERLAY_DEV" \
   /bin/bash -euxo pipefail <<'CHROOT'
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get -y upgrade
@@ -99,6 +99,7 @@ systemd-machine-id-setup
 
 # Locale
 echo 'LANG=en_US.UTF-8' > /etc/default/locale
+ln -sf /usr/share/zoneinfo/UTC /etc/localtime
 locale-gen en_US.UTF-8
 
 # NetworkManager handles the virtio NIC (DHCP) via netplan
@@ -111,7 +112,6 @@ NETPLAN
 
 # Overlay: root read-only, writes go to the second disk (see man overlayroot.conf)
 echo "overlayroot=\"device:dev=$OVERLAY_DEV,timeout=30,recurse=0\"" > /etc/overlayroot.local.conf
-update-initramfs -u
 
 # GRUB: install to the removable path (EFI/BOOT/BOOTAA64.EFI) and stop it trying
 # to write the recordfail flag to the read-only base disk.
@@ -126,7 +126,8 @@ GRUB_CMDLINE_LINUX=""
 GRUB_TERMINAL=console
 GRUB_DISABLE_OS_PROBER=true
 GRUBDEF
-grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram
+grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram --bootloader-id=ubuntu
+update-initramfs -u -k all
 update-grub
 
 # Default desktop user with automatic login
@@ -149,18 +150,19 @@ AutomaticLogin=skos
 AutomaticLoginDelay=0
 GDM
 systemctl set-default graphical.target
-systemctl enable gdm3 skos-resize-overlay.service mnt-macshare.mount || true
+for unit in NetworkManager systemd-resolved gdm3 spice-vdagentd gdm3 skos-resize-overlay.service mnt-macshare.mount; do
+  systemctl enable "$unit"
+done
 
 # DNS now handled by systemd-resolved
 ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-
-systemctl enable NetworkManager systemd-resolved
 
 # Trim: services we do not need in a VM
 systemctl stop apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
 systemctl disable apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
 apt-get autoremove
 apt-get clean
+rm -rf /var/lib/apt/lists/*
 CHROOT
 
 sync
